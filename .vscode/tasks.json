@@ -1,0 +1,43 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "run",
+      "type": "shell",
+      "command": "${workspaceFolder}\\run.cmd",
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "smoke",
+      "type": "shell",
+      "command": "${workspaceFolder}\\smoke.cmd",
+      "problemMatcher": []
+    },
+    {
+      "label": "bot: run main.py",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": ["${workspaceFolder}/main.py"],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "bot: run live_execution.py",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": ["${workspaceFolder}/live_execution.py"],
+      "problemMatcher": []
+    },
+    {
+      "label": "bot: run smoke test",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": ["-m", "live_smoke_test"],
+      "problemMatcher": []
+    }
+  ]
+}

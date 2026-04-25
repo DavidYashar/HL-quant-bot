@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.pyo
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Secrets
+.env
+**/.env
+
+# Logs / runtime artifacts
+logs/
+live_logs/
+analysisData/
+*.log
+pip_install*.log
+robocopy_*.log
+
+# VS Code local state
+.vscode/*.log
