@@ -340,7 +340,12 @@ def main():
                 # in snapshot_now() guarantees this can't break the trading loop.
                 if _warehouse_snapshot is not None:
                     try:
-                        _warehouse_snapshot(api, Config.COINS, logger)
+                        # Trade list + warehouse-only extras (e.g. coins we want
+                        # OI history for so future ML can evaluate them, but are
+                        # not yet in the live trading universe).
+                        _extra = [c.strip() for c in os.getenv("WAREHOUSE_EXTRA_COINS", "").split(",") if c.strip()]
+                        _wh_coins = list(Config.COINS) + [c for c in _extra if c not in Config.COINS]
+                        _warehouse_snapshot(api, _wh_coins, logger)
                     except Exception as _e:  # extra belt-and-braces
                         logger.debug(f"[warehouse] snapshot top-level error: {_e}")
 

@@ -56,7 +56,7 @@ class Config:
     WS_RESTART_COOLDOWN_SECONDS = float(os.getenv("WS_RESTART_COOLDOWN_SECONDS", "10.0"))
 
     # Trading (filter empty coins from split)
-    raw_coins = [coin.strip() for coin in os.getenv("COINS", "BTC,ETH,HYPE,TON,ASTER,NEAR,LINK,TAO,ENA,XPL").split(",")]
+    raw_coins = [coin.strip() for coin in os.getenv("COINS", "BTC,ETH,HYPE,TON,ASTER,NEAR,LINK,TAO,ENA,XPL,xyz:CL").split(",")]
     COINS = [coin for coin in raw_coins if coin]  # Removes empty strings
 
     CANDLE_INTERVAL = os.getenv("CANDLE_INTERVAL", "15m")
