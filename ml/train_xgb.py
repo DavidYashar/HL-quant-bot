@@ -64,9 +64,9 @@ class WindowResult:
     n_train: int
     n_test: int
     n_trades: int
-    is_return_pct: float
     oos_return_pct: float
     oos_wr: float
+    oos_mean_bps: float
     pred_p95: float
 
 
@@ -93,25 +93,45 @@ def _make_xgb():
     )
 
 
-def _simulate_window(test_df: pd.DataFrame, preds: np.ndarray, p95: float, threshold: float = 50.0) -> tuple[float, int, float]:
-    """Return (cumulative pct return, n_trades, win_rate) for a single OOS window.
+def _simulate_window(test_df: pd.DataFrame, preds: np.ndarray, p95: float, threshold: float = 50.0,
+                     forward_bars: int = 4) -> tuple[float, int, float, float]:
+    """Return (cum_pct_return, n_trades, win_rate, mean_trade_bps).
 
-    Trade rule: at each bar with |score|>=threshold, take a position; close after
-    FORWARD_BARS bars. Position return = sign(score) * fwd_ret_4h. We sum returns
-    multiplicatively (compounding) for fairness.
+    Important: forward returns OVERLAP (bar t and t+1 both look 4 bars ahead).
+    Trading every signal would compound the same move multiple times. We
+    enforce non-overlap PER COIN: after taking a trade, skip `forward_bars`
+    bars on that coin before the next trade is allowed.
+
+    All accounting in *log* return space, then converted at the end.
     """
     if p95 <= 0:
-        return 0.0, 0, 0.0
+        return 0.0, 0, 0.0, 0.0
+    test_df = test_df.reset_index(drop=True)
     scores = np.clip(preds / p95 * 100.0, -100.0, 100.0)
     actual = test_df["fwd_ret_4h"].to_numpy()
     side = np.where(scores >= threshold, 1, np.where(scores <= -threshold, -1, 0))
-    mask = side != 0
-    if not mask.any():
-        return 0.0, 0, 0.0
-    trade_rets = side[mask] * actual[mask]
-    cum_pct = (np.exp(trade_rets.sum()) - 1.0) * 100.0
-    wr = float((trade_rets > 0).mean()) if len(trade_rets) else 0.0
-    return float(cum_pct), int(mask.sum()), wr
+
+    trade_log_rets: list[float] = []
+    coins = test_df["coin"].to_numpy() if "coin" in test_df.columns else np.array(["_"] * len(test_df))
+    next_allowed: dict[str, int] = {}
+    for i in range(len(test_df)):
+        if side[i] == 0:
+            continue
+        c = coins[i]
+        if i < next_allowed.get(c, 0):
+            continue
+        if not np.isfinite(actual[i]):
+            continue
+        trade_log_rets.append(side[i] * actual[i])
+        next_allowed[c] = i + forward_bars
+
+    if not trade_log_rets:
+        return 0.0, 0, 0.0, 0.0
+    arr = np.array(trade_log_rets)
+    cum_pct = (np.exp(arr.sum()) - 1.0) * 100.0
+    wr = float((arr > 0).mean())
+    mean_bps = float(arr.mean() * 10_000.0)  # log-return ≈ pct; ×10000 = bps
+    return float(cum_pct), int(arr.size), wr, mean_bps
 
 
 def walk_forward(df: pd.DataFrame, train_days: int, test_days: int) -> list[WindowResult]:
@@ -141,25 +161,24 @@ def walk_forward(df: pd.DataFrame, train_days: int, test_days: int) -> list[Wind
         # Calibration: 95th pct of |predictions on training set|
         tr_pred = model.predict(tr[FEATURE_COLS])
         p95 = float(np.quantile(np.abs(tr_pred), 0.95)) or 1e-9
-        is_ret, _, _ = _simulate_window(tr.assign(fwd_ret_4h=tr["fwd_ret_4h"]), tr_pred, p95)
 
         te_pred = model.predict(te[FEATURE_COLS])
-        oos_ret, n_trades, wr = _simulate_window(te, te_pred, p95)
+        oos_ret, n_trades, wr, mean_bps = _simulate_window(te, te_pred, p95)
 
         r = WindowResult(
             train_start=tr_start, train_end=tr_end,
             test_start=te_start, test_end=te_end,
             n_train=len(tr), n_test=len(te),
             n_trades=n_trades,
-            is_return_pct=is_ret,
             oos_return_pct=oos_ret,
             oos_wr=wr,
+            oos_mean_bps=mean_bps,
             pred_p95=p95,
         )
         results.append(r)
         td = pd.to_datetime(te_start, unit="ms", utc=True).strftime("%Y-%m-%d")
         print(f"  [{td}]  train={len(tr):>5}  test={len(te):>4}  trades={n_trades:>4}"
-              f"  IS={is_ret:+6.2f}%  OOS={oos_ret:+6.2f}%  WR={wr*100:5.1f}%  p95={p95:.4f}")
+              f"  OOS={oos_ret:+6.2f}%  mean={mean_bps:+6.1f}bps  WR={wr*100:5.1f}%  p95={p95:.4f}")
         cur += step_ms
 
     return results
@@ -204,34 +223,32 @@ def main() -> None:
         raise SystemExit("no walk-forward windows produced — dataset too short")
 
     arr_oos = np.array([r.oos_return_pct for r in results])
-    arr_is = np.array([r.is_return_pct for r in results])
+    arr_bps = np.array([r.oos_mean_bps for r in results])
     n_prof = int((arr_oos > 0).sum())
     avg_oos = float(arr_oos.mean())
     sum_oos = float(arr_oos.sum())
-    avg_is = float(arr_is.mean())
-    decay = 1.0 - (avg_oos / avg_is) if avg_is > 0 else float("inf")
+    avg_bps = float(arr_bps.mean())
     avg_wr = float(np.mean([r.oos_wr for r in results]))
     total_trades = int(sum(r.n_trades for r in results))
 
     print("\n" + "=" * 70)
-    print("WALK-FORWARD SUMMARY")
+    print("WALK-FORWARD SUMMARY (out-of-sample only; non-overlapping trades)")
     print("=" * 70)
     print(f"  windows:           {len(results)}")
     print(f"  profitable:        {n_prof} / {len(results)}")
     print(f"  avg OOS return:    {avg_oos:+.2f}% / {args.test_days}d")
     print(f"  sum OOS return:    {sum_oos:+.2f}%")
-    print(f"  avg IS return:     {avg_is:+.2f}%")
-    print(f"  IS→OOS decay:      {decay*100:.1f}%")
+    print(f"  mean per-trade:    {avg_bps:+.1f} bps  (raw edge — must be > ~5 bps to beat fees+slip)")
     print(f"  avg OOS WR:        {avg_wr*100:.1f}%")
     print(f"  total OOS trades:  {total_trades}")
 
-    # Gate
-    print("\nGATE (deploy iff avg OOS > +2.28% AND decay < 70%):")
+    # Gate (decay metric removed — IS metric on overfit training data is meaningless)
+    print(f"\nGATE (deploy iff avg OOS > +{GATE_OOS_AVG_PCT_PER_2WK}% AND mean per-trade > 5 bps):")
     gate_ret = avg_oos > GATE_OOS_AVG_PCT_PER_2WK
-    gate_dec = decay < GATE_DECAY_MAX
-    verdict = "PASS  → safe to deploy" if (gate_ret and gate_dec) else "FAIL  → DO NOT deploy"
-    print(f"  avg OOS  {avg_oos:+.2f}% > {GATE_OOS_AVG_PCT_PER_2WK}%   ?  {'YES' if gate_ret else 'NO'}")
-    print(f"  decay    {decay*100:.1f}% < {GATE_DECAY_MAX*100:.0f}%        ?  {'YES' if gate_dec else 'NO'}")
+    gate_edge = avg_bps > 5.0
+    verdict = "PASS  → safe to deploy" if (gate_ret and gate_edge) else "FAIL  → DO NOT deploy"
+    print(f"  avg OOS    {avg_oos:+.2f}% > {GATE_OOS_AVG_PCT_PER_2WK}%   ?  {'YES' if gate_ret else 'NO'}")
+    print(f"  mean trade {avg_bps:+.1f}bps > 5bps         ?  {'YES' if gate_edge else 'NO'}")
     print(f"  → {verdict}")
 
     # Save final model
@@ -245,7 +262,7 @@ def main() -> None:
         "target_col": TARGET_COL,
         "weight_col": WEIGHT_COL,
         "calibration_p95_abs_pred": p95,
-        "trained_at_ms": int(pd.Timestamp.utcnow().timestamp() * 1000),
+        "trained_at_ms": int(pd.Timestamp.now(tz="UTC").timestamp() * 1000),
         "n_train_rows": len(df),
         "coins": sorted(df["coin"].unique().tolist()),
         "wf_summary": {
@@ -253,15 +270,14 @@ def main() -> None:
             "profitable": n_prof,
             "avg_oos_pct": avg_oos,
             "sum_oos_pct": sum_oos,
-            "avg_is_pct": avg_is,
-            "decay": decay,
+            "mean_per_trade_bps": avg_bps,
             "avg_wr": avg_wr,
             "total_trades": total_trades,
         },
         "gate": {
-            "passed": bool(gate_ret and gate_dec),
+            "passed": bool(gate_ret and gate_edge),
             "avg_oos_threshold": GATE_OOS_AVG_PCT_PER_2WK,
-            "decay_threshold": GATE_DECAY_MAX,
+            "mean_bps_threshold": 5.0,
         },
         "wf_windows": [asdict(r) for r in results],
     }
