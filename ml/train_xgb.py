@@ -184,8 +184,16 @@ def main() -> None:
         raise SystemExit(f"missing {DATASET} — run build_features then build_labels first")
 
     df = pd.read_parquet(DATASET)
-    df = df.dropna(subset=FEATURE_COLS + [TARGET_COL, WEIGHT_COL]).reset_index(drop=True)
+    # Only require label + weight non-null. XGBoost handles NaN features natively
+    # (important: OI features are NaN before the snapshotter started ~3 weeks ago).
+    df = df.dropna(subset=[TARGET_COL, WEIGHT_COL]).reset_index(drop=True)
     print(f"loaded {len(df)} labelled rows  ({df['coin'].nunique()} coins)")
+    nan_pct = df[FEATURE_COLS].isna().mean() * 100
+    n_with_nan = (nan_pct > 0).sum()
+    if n_with_nan:
+        print(f"feature NaN coverage (top 5):")
+        for col, pct in nan_pct.sort_values(ascending=False).head(5).items():
+            print(f"    {col:<22} {pct:5.1f}% NaN")
     print(f"date range: "
           f"{pd.to_datetime(df['ts'].min(), unit='ms', utc=True).strftime('%Y-%m-%d')} → "
           f"{pd.to_datetime(df['ts'].max(), unit='ms', utc=True).strftime('%Y-%m-%d')}")
