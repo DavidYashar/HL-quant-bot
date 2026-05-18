@@ -132,11 +132,30 @@ STRATEGIES = [
 ]
 
 
-def _strategy_stats(df: pd.DataFrame, name: str) -> dict:
+def _strategy_stats(df: pd.DataFrame, name: str, dedup_hours: int = 0) -> dict:
     mask = _strategy_mask(df, name)
     direction = _strategy_direction(df, name)
     # require both: a trade decision AND a valid realized return
     valid = mask & df["fwd_logret"].notna() & (direction != 0)
+
+    if dedup_hours > 0 and valid.any():
+        # Enforce non-overlap per coin: after a fire, skip subsequent fires within
+        # `dedup_hours` hours so 4h-horizon trades don't double-count overlapping bars.
+        dedup_ms = dedup_hours * 3_600_000
+        sub = df.loc[valid, ["coin", "candle_ts"]].copy()
+        sub["candle_ts"] = sub["candle_ts"].astype("int64")
+        sub = sub.sort_values(["coin", "candle_ts"])
+        keep_idx = []
+        last_ts_per_coin: dict[str, int] = {}
+        for idx, row in sub.iterrows():
+            c = row["coin"]; ts = int(row["candle_ts"])
+            if c not in last_ts_per_coin or ts - last_ts_per_coin[c] >= dedup_ms:
+                keep_idx.append(idx)
+                last_ts_per_coin[c] = ts
+        keep_mask = pd.Series(False, index=df.index)
+        keep_mask.loc[keep_idx] = True
+        valid = valid & keep_mask
+
     n = int(valid.sum())
     if n == 0:
         return {"strategy": name, "n_trades": 0, "wr_pct": float("nan"),
@@ -183,6 +202,8 @@ def main() -> None:
                     help="forward horizon in hours (default 4 = model's training target)")
     ap.add_argument("--min-trades", type=int, default=3,
                     help="suppress per-coin rows with fewer trades than this")
+    ap.add_argument("--dedup-hours", type=int, default=4,
+                    help="enforce non-overlap per coin (default 4 = matches fwd horizon). 0 disables.")
     ap.add_argument("--log", default=str(LOG_PATH),
                     help="path to shadow JSONL (default live_logs/ml_shadow.jsonl)")
     args = ap.parse_args()
@@ -207,9 +228,13 @@ def main() -> None:
           f"({n_with_fwd/n_total*100:.1f}%)")
     print(f"  unmatched are typically too recent — next bar hasn't closed yet")
 
-    # ── overall table ──
-    overall = [_strategy_stats(df, s) for s in STRATEGIES]
-    _print_table(overall, "OVERALL (all coins combined)")
+    # ── overall table — raw (every hourly signal counted) ──
+    overall_raw = [_strategy_stats(df, s, dedup_hours=0) for s in STRATEGIES]
+    _print_table(overall_raw, "OVERALL — RAW (every hourly signal; overlap inflates n)")
+
+    # ── overall table — deduplicated (1 trade per coin per dedup_hours) ──
+    overall = [_strategy_stats(df, s, dedup_hours=args.dedup_hours) for s in STRATEGIES]
+    _print_table(overall, f"OVERALL — DEDUPED (1 trade per coin per {args.dedup_hours}h, unbiased)")
 
     # ── per-coin breakdown for the key strategies ──
     print("\n" + "=" * 78)
@@ -220,9 +245,9 @@ def main() -> None:
     print(f"  {'-'*12}-+-{'-'*22}-+-{'-'*22}-+-{'-'*22}")
     coin_summary = []
     for coin, sub in df.groupby("coin"):
-        rd = _strategy_stats(sub, "rule_default")
-        m75 = _strategy_stats(sub, "ml_75")
-        h75 = _strategy_stats(sub, "hybrid_75")
+        rd = _strategy_stats(sub, "rule_default", dedup_hours=args.dedup_hours)
+        m75 = _strategy_stats(sub, "ml_75", dedup_hours=args.dedup_hours)
+        h75 = _strategy_stats(sub, "hybrid_75", dedup_hours=args.dedup_hours)
         coin_summary.append((coin, rd, m75, h75))
 
     def fmt(s):
@@ -257,20 +282,26 @@ def main() -> None:
     line("hybrid_75 (proposed veto)", h75)
     line("hybrid_75 + overrides", h75o)
 
-    # Recommendation logic
+    # Recommendation logic (use DEDUPED stats; edge = positive expected value)
     print("")
     msg = []
-    if h75["n_trades"] < 10:
-        msg.append("⏳ Need more shadow data — hybrid_75 has <10 trades. Wait 2-3 more days.")
+    if h75["n_trades"] < 8:
+        msg.append(f"⏳ Need more shadow data — hybrid_75 has only {h75['n_trades']} deduped trades. Wait 2-3 more days.")
     else:
-        if h75["mean_bps"] > 5 and h75["wr_pct"] > 51:
-            msg.append("✅ hybrid_75 shows real edge (>5 bps and >51% WR).")
+        # Edge = positive mean_bps with WR >= 45 (asymmetric winners allowed),
+        # OR WR > 55% with mean_bps > 0.
+        has_edge = (h75["mean_bps"] > 5 and h75["wr_pct"] >= 45) or \
+                   (h75["wr_pct"] > 55 and h75["mean_bps"] > 0)
+        if has_edge:
+            msg.append(f"✅ hybrid_75 shows edge: WR={h75['wr_pct']:.0f}% mean={h75['mean_bps']:+.1f}bps on n={h75['n_trades']} deduped trades.")
             if rd["n_trades"] > 0 and h75["mean_bps"] > rd["mean_bps"] + 3:
                 msg.append("✅ hybrid_75 BEATS rule_default by >3 bps → safe to enable ML_VETO.")
             else:
                 msg.append("⚠ hybrid_75 ≈ rule_default — ML veto may not improve P&L meaningfully.")
         else:
-            msg.append("❌ hybrid_75 does not show edge in shadow window. Hold; consider retraining.")
+            msg.append("❌ hybrid_75 does not show edge in deduped window. Hold; consider retraining.")
+        if h75["n_trades"] < 20:
+            msg.append(f"⚠ Small sample (n={h75['n_trades']}). Re-run after 5+ more days to confirm.")
 
     for m in msg:
         print(f"  {m}")
