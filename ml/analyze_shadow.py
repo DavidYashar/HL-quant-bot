@@ -200,7 +200,7 @@ def main() -> None:
                     help="only analyze records from the last N days")
     ap.add_argument("--hours-forward", type=int, default=4,
                     help="forward horizon in hours (default 4 = model's training target)")
-    ap.add_argument("--min-trades", type=int, default=3,
+    ap.add_argument("--min-trades", type=int, default=1,
                     help="suppress per-coin rows with fewer trades than this")
     ap.add_argument("--dedup-hours", type=int, default=4,
                     help="enforce non-overlap per coin (default 4 = matches fwd horizon). 0 disables.")
